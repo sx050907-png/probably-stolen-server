@@ -25,7 +25,7 @@ public sealed class StakeLedger
     static void Id(string id)=>Need(Regex.IsMatch(id,"^[a-f0-9]{32}$"),"cash_id","暂存编号无效。");
     static SqliteCommand Cmd(SqliteConnection db,SqliteTransaction? tx,string sql,params (string,object)[] args){var c=db.CreateCommand();c.Transaction=tx;c.CommandText=sql;foreach(var p in args)c.Parameters.AddWithValue(p.Item1,p.Item2);return c;}
     static int Wallet(SqliteConnection db,SqliteTransaction? tx,string account,string save){using var c=Cmd(db,tx,"SELECT balance FROM cash_wallets WHERE account=$a AND save_id=$s",("$a",account),("$s",save));return Convert.ToInt32(c.ExecuteScalar()??0);}
-    static void Change(SqliteConnection db,SqliteTransaction tx,string account,string save,int delta){
+    internal static void Change(SqliteConnection db,SqliteTransaction tx,string account,string save,int delta){
         long balance=(long)Wallet(db,tx,account,save)+delta;Need(balance>=0&&balance<=1000000000,"cash_balance","暂存信用点不足，或余额超过上限。");
         using var c=Cmd(db,tx,"INSERT INTO cash_wallets(account,save_id,balance) VALUES($a,$s,$v) ON CONFLICT(account,save_id) DO UPDATE SET balance=excluded.balance",("$a",account),("$s",save),("$v",balance));c.ExecuteNonQuery();
     }

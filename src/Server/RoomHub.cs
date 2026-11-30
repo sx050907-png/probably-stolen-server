@@ -10,7 +10,7 @@ public sealed class Session(string name,string? accountId=null,string provider="
     public string Provider { get; } = provider;
     public Privacy Privacy=new();
     public string PlayerFilter="all";
-    public string Name { get; } = name;
+    public string Name { get; internal set; } = name;
     public string? RoomCode;
     public Client? Client;
     public DateTime LastSeen = DateTime.UtcNow;
@@ -95,7 +95,7 @@ public sealed partial class RoomHub(int graceSeconds, Action<ServerEvent>? audit
     readonly Dictionary<string, Invitation> invitations = new();
     readonly Dictionary<string, DateTime> inviteCooldown = new();
     sealed record Invitation(string Id,string From,string To,string Code,DateTime Expires);
-    public static readonly string[] Features={"lobby","invitations","stud","three","holdem","blackjack","landlord","mahjong","dice","bots","accounts","privacy","playerFilter","chat","visits","trades","storeStakes","goodsStakes","sharedShop","shopReception","roundGoods","groupGoods","shopBell","shopDisplay","shopCounter","tradeBatch","shopCounterBatch","higherStakes","contacts","playerPhones","playerMarket","physicalGear","gearDurability","gearMaintenance","landlordBanter","tableVoice","tableVoiceAllModes","tableTech","shopHours"};
+    public static readonly string[] Features={"lobby","invitations","stud","three","holdem","blackjack","landlord","mahjong","dice","bots","accounts","privacy","playerFilter","chat","visits","trades","storeStakes","goodsStakes","sharedShop","shopReception","roundGoods","groupGoods","shopBell","shopDisplay","shopCounter","tradeBatch","shopCounterBatch","higherStakes","contacts","playerPhones","playerMarket","marketSafety","physicalGear","gearDurability","gearMaintenance","landlordBanter","tableVoice","tableVoiceAllModes","tableTech","shopHours","peerLoans","phoneCredit","phoneCreditInterest","accountRename"};
     void Audit(string name,Session session,Room? room=null,string? reason=null)=>audit?.Invoke(new ServerEvent(name,session.Id,room?.Code,room?.Mode,reason));
     static void FundsRate(Session session){
         var now=DateTime.UtcNow;if((now-session.FundsSince).TotalMinutes>=1){session.FundsSince=now;session.FundsCount=0;}
@@ -220,9 +220,15 @@ public sealed partial class RoomHub(int graceSeconds, Action<ServerEvent>? audit
                 Need(moderation?.Banned(session.Id)!=true,"account_banned","该账号已被服主停用。");
                 var now = DateTime.UtcNow;
                 session.LastSeen = now;
-                if ((now - session.RateSince).TotalSeconds >= 1) { session.RateSince = now; session.RateCount = 0; }
-                Need(++session.RateCount <= 20, "rate_limit", "操作太快，请稍候。");
-                if(command.Type is "cashTransfer" or "cashCancel" or "cashDelivered" or "goodsOffer" or "goodsCancel" or "goodsDelivered" or "tradeOffer" or "tradeCancel" or "tradeAccept")FundsRate(session);
+                // A loan can trigger phone, note and wallet refreshes at the same time.
+                // Commit and acknowledge money through the independent funds limit.
+                if(command.Type is "cashTransfer" or "cashCancel" or "cashDelivered" or "friendAsk" or "friendAgree" or "friendQuote" or "friendAccept" or "friendDecline" or "friendRepay")
+                    FundsRate(session);
+                else {
+                    if ((now - session.RateSince).TotalSeconds >= 1) { session.RateSince = now; session.RateCount = 0; }
+                    Need(++session.RateCount <= 20, "rate_limit", "操作太快，请稍候。");
+                    if(command.Type is "goodsOffer" or "goodsCancel" or "goodsDelivered" or "tradeOffer" or "tradeCancel" or "tradeAccept")FundsRate(session);
+                }
                 Need(availability.Status=="online"||!(command.Type is "create" or "join" or "addBot"||command.Type=="ready"&&command.Ready!=false),"maintenance",availability.Message);
                 if (command.Type == "ping") { client.Send(new { type = "pong" }); return; }
                 if (command.Type == "sync") { SendState(session); SendDirectory(session); return; }
@@ -236,10 +242,24 @@ public sealed partial class RoomHub(int graceSeconds, Action<ServerEvent>? audit
                     case "tablePhrase": TablePhrase(session,command);client.Send(new{type="ack",id=command.Id,ok=true});return;
                     case "contacts":case "contactSettings":case "contactBlock":case "contactHistory":case "contactRead":case "contactSend":case "contactReceipt":case "phoneStart":case "phoneAccept":case "phoneEnd":case "phoneDial":case "phoneRead":
                         ContactCommand(session,command);client.Send(new{type="ack",id=command.Id,ok=true});return;
+                    case "friendNotes":case "friendAsk":case "friendAgree":case "friendQuote":case "friendAccept":case "friendDecline":case "friendRepay":case "friendPayouts":
+                        FriendCreditCommand(session,command);client.Send(new{type="ack",id=command.Id,ok=true});return;
+                    case "peerNotes":case "peerInspect":case "peerOffer":case "peerSign":case "peerCancel":case "peerPay":case "peerCollect":
+                        PeerLoanCommand(session,command);client.Send(new{type="ack",id=command.Id,ok=true});return;
                     case "marketBrowse":case "marketPreview":case "marketOffer":case "marketBuy":case "marketCancel":case "marketStatus":case "marketDelivered":
+                    case "marketReport":case "marketBlock":case "marketBlocked":
                         MarketCommand(session,command);client.Send(new{type="ack",id=command.Id,ok=true});return;
                     case "playerFilter": Need(command.Filter is "all" or "steam" or "nonSteam","bad_filter","玩家筛选无效。");session.PlayerFilter=command.Filter;client.Send(new{type="ack",id=command.Id,ok=true});SendDirectory(session);return;
                     case "privacy": SetPrivacy(session,command);break;
+                    case "rename":
+                        Need(session.AccountId!=null&&accounts!=null,"account_required","登录账号后才可以修改昵称。");
+                        string nickname=Accounts.Nickname(command.Name);
+                        moderation?.Content(nickname);
+                        accounts!.SetNickname(session.AccountId!,nickname);
+                        session.Name=nickname;
+                        client.Send(new{type="ack",id=command.Id,ok=true,selfName=nickname});
+                        if(Current(session) is {} renamedRoom)Broadcast(renamedRoom);
+                        BroadcastLobby();return;
                     case "chat": Chat(session,command.Text,command.Channel);client.Send(new{type="ack",id=command.Id,ok=true});return;
                     case "visit": Visit(session,command.Target);break;
                     case "leaveVisit": LeaveVisit(session);break;
@@ -484,7 +504,7 @@ public sealed partial class RoomHub(int graceSeconds, Action<ServerEvent>? audit
         }};
     }
 
-    object DirectoryView(Session viewer)=>new {type="lobby",selfId=viewer.Id,selfPhone=phones?.Number(viewer.AccountId)??"",selfAppearance=viewer.Avatar,features=FeaturesFor(viewer),totalOnline=sessions.Values.Count(Online),filter=viewer.PlayerFilter,privacy=viewer.Privacy,
+    object DirectoryView(Session viewer)=>new {type="lobby",selfId=viewer.Id,selfName=viewer.Name,selfPhone=phones?.Number(viewer.AccountId)??"",selfAppearance=viewer.Avatar,features=FeaturesFor(viewer),totalOnline=sessions.Values.Count(Online),filter=viewer.PlayerFilter,privacy=viewer.Privacy,
         players=sessions.Values.Where(Online).Where(s=>viewer.PlayerFilter=="all"||(s.Provider=="steam")== (viewer.PlayerFilter=="steam")).Take(100).Select(s=>new{id=s.Id,name=s.Name,number=phones?.Number(s.AccountId)??"",provider=s.Provider,avatar=s.Avatar,visitsEnabled=s.Privacy.AllowVisits,allowVisits=s.Privacy.AllowVisits&&shops.ContainsKey(s.Id)&&HostHours(s)=="",shopHours=s.Privacy.AllowVisits?HostHours(s):"",allowInvites=s.Privacy.AllowInvites,status=s.RoomCode==null?"lobby":Current(s)?.Game is {Done:false}?"playing":"room"}).ToArray(),
         rooms=rooms.Values.Where(r=>r.Public).Take(64).Select(r=>new{code=r.Code,name=r.Name,game=r.Mode,economy=r.Economy,techEnabled=r.TechEnabled,seats=r.Seats.Count(s=>s!=null),capacity=r.Seats.Length,bots=r.Seats.Count(s=>s?.Session.Provider=="bot"),canJoin=(!r.TechEnabled||CanPlayTech(viewer,r))&&(r.Game is null||r.Game.Done)&&r.Seats.Any(s=>s==null||s.Session.Provider=="bot"),playing=r.Game is {Done:false},ante=r.Ante,buyIn=r.BuyIn}).ToArray(),
         invitations=invitations.Values.Where(i=>i.To==viewer.Id&&i.Expires>DateTime.UtcNow&&rooms.TryGetValue(i.Code,out var invited)&&(!invited.TechEnabled||CanPlayTech(viewer,invited))).Take(8).Select(i=>new{id=i.Id,fromId=i.From,fromName=sessions.Values.FirstOrDefault(s=>s.Id==i.From)?.Name??"桌友",code=i.Code,game=rooms[i.Code].Mode,techEnabled=rooms[i.Code].TechEnabled,name=rooms[i.Code].Name,expiresAt=i.Expires}).ToArray()};
@@ -519,6 +539,7 @@ public sealed partial class RoomHub(int graceSeconds, Action<ServerEvent>? audit
         {
             var now = DateTime.UtcNow;
             ExpireContacts(now);
+            TickPeerLoans(now);
             ExpireShopInquiries(now);
             ExpireCounters(now);
             foreach(var session in sessions.Values.Where(s=>Online(s)&&moderation?.Banned(s.Id)==true).ToArray())session.Client?.Stop();

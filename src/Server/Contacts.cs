@@ -24,13 +24,13 @@ public sealed partial class RoomHub {
         if(command.Type=="contacts"){SendContacts(session);return;}
         if(command.Type=="phoneRead"){phones!.Read(session.Id);SendContacts(session);return;}
         if(command.Type=="phoneDial"){
+            var target=phones!.Resolve(command.Number);Need(target!=null,"number_missing","这个号码还没有人使用。");peer=target!.Id;
+            ContactPeer(session,peer);
+            session.Client!.Send(new{type="phoneResolved",request=command.Id,peer,name=target.Name,number=phones.Number(peer)});
             Need(!phoneCalls.Values.Any(c=>c.From==session.Id||c.To==session.Id),"call_busy","请先结束当前通话。");
             Need(!phoneDialCooldown.TryGetValue(session.Id,out var lastDial)||(DateTime.UtcNow-lastDial).TotalSeconds>=2,"call_rate","请稍等片刻再拨号。");
             phoneDialCooldown[session.Id]=DateTime.UtcNow;
             if(phoneDialCooldown.Count>1000)foreach(var key in phoneDialCooldown.Where(p=>(DateTime.UtcNow-p.Value).TotalMinutes>5).Select(p=>p.Key).ToArray())phoneDialCooldown.Remove(key);
-            var target=phones!.Resolve(command.Number);Need(target!=null,"number_missing","这个号码还没有人使用。");peer=target!.Id;
-            ContactPeer(session,peer);
-            session.Client!.Send(new{type="phoneResolved",peer,name=target.Name,number=phones.Number(peer)});
         }
         if(command.Type=="contactReceipt"){
             Need(command.Receipt.Length is >0 and <=64,"bad_message","消息编号无效。");var saved=contacts!.Existing(session.Id,command.Receipt);

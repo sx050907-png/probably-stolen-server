@@ -17,6 +17,11 @@ public sealed class MarketLedger {
             CREATE INDEX IF NOT EXISTS market_browse ON market_listings(state,created);
             CREATE INDEX IF NOT EXISTS market_seller ON market_listings(seller,seller_save,state);
             CREATE INDEX IF NOT EXISTS market_buyer ON market_listings(buyer,buyer_save,state);
+            CREATE TABLE IF NOT EXISTS market_blocks(
+              owner TEXT NOT NULL,seller TEXT NOT NULL,created TEXT NOT NULL,PRIMARY KEY(owner,seller));
+            CREATE TABLE IF NOT EXISTS market_reports(
+              reporter TEXT NOT NULL,listing TEXT NOT NULL,seller TEXT NOT NULL,label TEXT NOT NULL,
+              price INTEGER NOT NULL,reason TEXT NOT NULL,created TEXT NOT NULL,PRIMARY KEY(reporter,listing));
             """);c.ExecuteNonQuery();
     }
     static SqliteCommand Cmd(SqliteConnection db,SqliteTransaction? tx,string sql,params (string,object)[] args){var c=db.CreateCommand();c.Transaction=tx;c.CommandText=sql;foreach(var p in args)c.Parameters.AddWithValue(p.Item1,p.Item2);return c;}
@@ -45,6 +50,7 @@ public sealed class MarketLedger {
         using var db=accounts.Open();using var tx=db.BeginTransaction();Expire(db,tx);var row=Read(db,tx,id);Need(row!=null,"market_gone","这件货已下架。");
         if(row!.State=="sold"&&row.Buyer==buyer&&row.BuyerSave==save){Need(row.Price==expectedPrice,"market_conflict","购买记录的金额不符。");return row;}
         Need(row.State=="listed"&&row.Price==expectedPrice,"market_gone","这件货已成交或下架，请刷新市场。");Need(row.Seller!=buyer,"market_self","不能购买自己上架的物品。");
+        Need(!IsBlocked(db,tx,buyer,row.Seller),"market_blocked","你已拉黑这位卖家。");
         // Both wallets and the unique item change hands in one SQLite transaction.
         ChangeWallet(db,tx,buyer,save,-row.Price);ChangeWallet(db,tx,row.Seller,row.SellerSave,row.Price);
         using(var c=Cmd(db,tx,"UPDATE market_listings SET state='sold',buyer=$a,buyer_save=$s WHERE id=$i AND state='listed'",("$a",buyer),("$s",save),("$i",id)))Need(c.ExecuteNonQuery()==1,"market_gone","这件货刚刚被别人买走了。");
@@ -74,14 +80,58 @@ public sealed class MarketLedger {
     }
     public Listing Delivered(string owner,string save,string id){
         Scope(owner,save,id);using var db=accounts.Open();using var tx=db.BeginTransaction();var row=Read(db,tx,id);Need(row!=null,"market_gone","货单不存在。");
-        Need(row!.State=="sold"&&row.Buyer==owner&&row.BuyerSave==save||row.State=="cancelled"&&row.Seller==owner&&row.SellerSave==save,"market_scope","这件货目前不能由你领取。");
+        Need((row!.State=="sold"||row.State=="foreclosed")&&row.Buyer==owner&&row.BuyerSave==save||row.State=="cancelled"&&row.Seller==owner&&row.SellerSave==save,"market_scope","这件货目前不能由你领取。");
         using(var c=Cmd(db,tx,"UPDATE market_listings SET delivered=1,payload='' WHERE id=$i",("$i",id)))c.ExecuteNonQuery();row=Read(db,tx,id)!;tx.Commit();return row;
     }
-    public Listing? Preview(string id){Need(id!=null&&Key.IsMatch(id),"market_scope","货单编号无效。");using var db=accounts.Open();Expire(db,null);var row=Read(db,null,id);Need(row?.State=="listed","market_gone","这件货已成交或下架。");return row;}
+    static bool IsBlocked(SqliteConnection db,SqliteTransaction? tx,string owner,string seller){
+        using var c=Cmd(db,tx,"SELECT 1 FROM market_blocks WHERE owner=$a AND seller=$s",("$a",owner),("$s",seller));
+        return c.ExecuteScalar()!=null;
+    }
+    public Listing? Preview(string id,string? viewer=null){
+        Need(id!=null&&Key.IsMatch(id),"market_scope","货单编号无效。");
+        using var db=accounts.Open();Expire(db,null);var row=Read(db,null,id);
+        Need(row?.State=="listed","market_gone","这件货已成交或下架。");
+        Need(viewer==null||!IsBlocked(db,null,viewer,row.Seller),"market_blocked","你已拉黑这位卖家。");
+        return row;
+    }
+    public void SetSellerBlock(string owner,string seller,bool blocked){
+        Need(Key.IsMatch(owner)&&seller!=null&&Key.IsMatch(seller)&&owner!=seller,"market_scope","这位卖家不可用。");
+        using var db=accounts.Open();
+        if(blocked){
+            using var exists=Cmd(db,null,"SELECT 1 FROM market_listings WHERE seller=$s AND label<>'' LIMIT 1",("$s",seller));
+            Need(exists.ExecuteScalar()!=null,"market_scope","找不到这位卖家的货单。");
+            using var c=Cmd(db,null,"INSERT OR IGNORE INTO market_blocks(owner,seller,created) VALUES($a,$s,$t)",
+                ("$a",owner),("$s",seller),("$t",DateTimeOffset.UtcNow.ToString("O")));
+            c.ExecuteNonQuery();
+        }else{
+            using var c=Cmd(db,null,"DELETE FROM market_blocks WHERE owner=$a AND seller=$s",("$a",owner),("$s",seller));
+            c.ExecuteNonQuery();
+        }
+    }
+    public string[] BlockedSellers(string owner,int page){
+        Need(Key.IsMatch(owner)&&page is >=0 and <=500,"market_scope","市场页码无效。");
+        using var db=accounts.Open();
+        using var c=Cmd(db,null,"SELECT seller FROM market_blocks WHERE owner=$a ORDER BY created DESC,seller LIMIT 7 OFFSET $p",("$a",owner),("$p",page*6));
+        using var r=c.ExecuteReader();var sellers=new List<string>();while(r.Read())sellers.Add(r.GetString(0));
+        return sellers.ToArray();
+    }
+    public (Listing Listing,bool Recorded) Report(string owner,string id,string reason){
+        Need(Key.IsMatch(owner)&&id!=null&&Key.IsMatch(id),"market_scope","货单编号无效。");
+        Need(reason is "spam" or "misleading" or "disruption","market_reason","请选择举报原因。");
+        using var db=accounts.Open();var row=Read(db,null,id);
+        Need(row!=null&&row.Label.Length>0&&row.State is "listed" or "sold" or "cancelled","market_gone","找不到这份货单。");
+        Need(row.Seller!=owner,"market_self","不能举报自己上架的物品。");
+        using var c=Cmd(db,null,"""
+            INSERT OR IGNORE INTO market_reports(reporter,listing,seller,label,price,reason,created)
+            VALUES($a,$i,$s,$l,$p,$r,$t)
+            """,("$a",owner),("$i",id),("$s",row.Seller),("$l",row.Label),("$p",row.Price),("$r",reason),("$t",DateTimeOffset.UtcNow.ToString("O")));
+        return (row,c.ExecuteNonQuery()==1);
+    }
     public Listing[] Browse(string owner,string save,string tab,int page){
         Need(owner!=null&&save!=null&&Key.IsMatch(owner)&&Key.IsMatch(save)&&page is >=0 and <=500,"market_scope","市场页码无效。");
         Need(tab is "buy" or "sell" or "orders","market_scope","未知市场分类。");using var db=accounts.Open();Expire(db,null);
-        string where=tab=="buy"?"state='listed'":tab=="sell"?"seller=$a AND seller_save=$s":"(buyer=$a AND buyer_save=$s) OR (seller=$a AND seller_save=$s AND state='cancelled')";
+        string where=tab=="buy"?"state='listed' AND NOT EXISTS(SELECT 1 FROM market_blocks b WHERE b.owner=$a AND b.seller=market_listings.seller)":
+            tab=="sell"?"seller=$a AND seller_save=$s":"(buyer=$a AND buyer_save=$s) OR (seller=$a AND seller_save=$s AND state='cancelled')";
         using var c=Cmd(db,null,"SELECT "+Columns+" FROM market_listings WHERE "+where+" ORDER BY CASE WHEN delivered=0 THEN 0 ELSE 1 END,created DESC,id LIMIT 7 OFFSET $p",("$a",owner),("$s",save),("$p",page*6));using var r=c.ExecuteReader();var rows=new List<Listing>();while(r.Read())rows.Add(Row(r));return rows.ToArray();
     }
 }

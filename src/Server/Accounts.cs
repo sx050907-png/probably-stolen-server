@@ -81,9 +81,15 @@ public sealed class Accounts
         if(!Regex.IsMatch(name,"^[a-z0-9_]{4,24}$",RegexOptions.CultureInvariant))throw new WireFault("bad_username","用户名需为 4–24 位字母、数字或下划线。");return name;}
     public static string Nickname(string? value){string name=(value??"").Trim();
         if(name.Length is <1 or >20 || name.Any(char.IsControl))throw new WireFault("bad_name","昵称请填 1–20 个字。");return name;}
+    public void SetNickname(string id,string name){
+        using var db=Open();using var cmd=db.CreateCommand();
+        cmd.CommandText="UPDATE accounts SET display_name=$n WHERE id=$i";
+        cmd.Parameters.AddWithValue("$n",Nickname(name));cmd.Parameters.AddWithValue("$i",id);
+        if(cmd.ExecuteNonQuery()!=1)throw new WireFault("account_required","请重新登录后再修改昵称。");
+    }
     static void Password(string? value){if(value is null || value.Length is <10 or >128)throw new WireFault("bad_password","密码长度需为 10–128 位。");}
     public async Task<AccountIdentity> Register(string? username,string? password,string? nickname,CancellationToken cancel=default){
-        string user=Username(username),name=Nickname(nickname);Password(password);
+        string user=Username(username),name=Nickname(string.IsNullOrWhiteSpace(nickname)?"店主":nickname);Password(password);
         if(!await hashes.WaitAsync(0,cancel))throw new WireFault("auth_busy","登录人数较多，请稍后再试。");
         try{
             byte[] salt=RandomNumberGenerator.GetBytes(16),hash=Rfc2898DeriveBytes.Pbkdf2(password!,salt,Iterations,HashAlgorithmName.SHA256,32);

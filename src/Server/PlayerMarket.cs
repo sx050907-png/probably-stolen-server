@@ -10,7 +10,22 @@ public sealed partial class RoomHub {
                 available=cash!.Balance(session.Id,command.SaveId),items=rows.Take(6).Select(r=>new{r.Id,r.Seller,r.Buyer,r.Label,r.Kind,r.Price,r.State,r.Created,r.Expires,r.Delivered,name=contacts?.Identity(r.Seller)?.Name??"玩家",number=phones?.Number(r.Seller)??""})});return;
         }
         if(command.Type=="marketPreview"){
-            var row=market!.Preview(command.Trade)!;session.Client!.Send(new{type="marketPreview",listing=new{row.Id,row.Seller,row.Label,row.Kind,row.Price,row.State,row.Payload,row.Expires,name=contacts?.Identity(row.Seller)?.Name??"玩家",number=phones?.Number(row.Seller)??""}});return;
+            var row=market!.Preview(command.Trade,session.Id)!;session.Client!.Send(new{type="marketPreview",listing=new{row.Id,row.Seller,row.Label,row.Kind,row.Price,row.State,row.Payload,row.Expires,name=contacts?.Identity(row.Seller)?.Name??"玩家",number=phones?.Number(row.Seller)??""}});return;
+        }
+        if(command.Type=="marketReport"){
+            var report=market!.Report(session.Id,command.Trade,command.Text);
+            if(report.Recorded)Audit("market_report",session,reason:$"{report.Listing.Id} {report.Listing.Seller} {command.Text}");
+            session.Client!.Send(new{type="marketSafety",request=command.Type,saveId=command.SaveId,listing=report.Listing.Id,recorded=report.Recorded});return;
+        }
+        if(command.Type=="marketBlock"){
+            market!.SetSellerBlock(session.Id,command.Target,command.Blocked);
+            session.Client!.Send(new{type="marketSafety",request=command.Type,saveId=command.SaveId,seller=command.Target,blocked=command.Blocked});return;
+        }
+        if(command.Type=="marketBlocked"){
+            int page=command.Choice??0;
+            var sellers=market!.BlockedSellers(session.Id,page);
+            session.Client!.Send(new{type="marketBlocked",saveId=command.SaveId,page,more=sellers.Length>6,
+                sellers=sellers.Take(6).Select(id=>new{id,name=contacts?.Identity(id)?.Name??"玩家",number=phones?.Number(id)??""})});return;
         }
         MarketLedger.Listing? receipt;
         if(command.Type=="marketOffer"){
